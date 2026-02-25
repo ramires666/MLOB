@@ -1,0 +1,223 @@
+{
+    "orderbook_depth_30s": {
+        "columns": [
+            [
+                "time",
+                "timestamp with time zone"
+            ],
+            [
+                "symbol",
+                "character varying"
+            ],
+            [
+                "percentage",
+                "double precision"
+            ],
+            [
+                "depth",
+                "double precision"
+            ],
+            [
+                "notional",
+                "double precision"
+            ]
+        ],
+        "btc_stats": {
+            "min": "2025-01-01 00:00:07+00:00",
+            "max": "2026-02-23 23:59:30+00:00",
+            "count": 12002416
+        },
+        "example_row": "(datetime.datetime(2025, 1, 11, 23, 59, 32, tzinfo=datetime.timezone.utc), '1000BONKUSDT', 4.0, 110205743.0, 3142018.567941)"
+    },
+    "agg_trades": {
+        "columns": [
+            [
+                "time",
+                "timestamp with time zone"
+            ],
+            [
+                "symbol",
+                "character varying"
+            ],
+            [
+                "agg_trade_id",
+                "bigint"
+            ],
+            [
+                "price",
+                "double precision"
+            ],
+            [
+                "quantity",
+                "double precision"
+            ],
+            [
+                "first_trade_id",
+                "bigint"
+            ],
+            [
+                "last_trade_id",
+                "bigint"
+            ],
+            [
+                "is_buyer_maker",
+                "boolean"
+            ]
+        ],
+        "btc_stats": {
+            "min": "2026-01-01 00:00:01.807000+00:00",
+            "max": "2026-01-31 23:59:59.730000+00:00",
+            "count": 44701670
+        },
+        "example_row": "(datetime.datetime(2026, 1, 7, 23, 59, 58, 22000, tzinfo=datetime.timezone.utc), '0GUSDT', 68240226, 0.9625, 6.0, 167775314, 167775314, False)"
+    },
+    "ml_model_metrics": {
+        "columns": [
+            [
+                "model_version",
+                "character varying"
+            ],
+            [
+                "pair_id",
+                "character varying"
+            ],
+            [
+                "train_period",
+                "daterange"
+            ],
+            [
+                "test_period",
+                "daterange"
+            ],
+            [
+                "auc_pr",
+                "double precision"
+            ],
+            [
+                "precision_score",
+                "double precision"
+            ],
+            [
+                "recall_score",
+                "double precision"
+            ],
+            [
+                "optimal_threshold",
+                "double precision"
+            ]
+        ],
+        "example_row": "None"
+    },
+    "funding_rates_8h": {
+        "columns": [
+            [
+                "time",
+                "timestamp with time zone"
+            ],
+            [
+                "symbol",
+                "character varying"
+            ],
+            [
+                "funding_interval_hours",
+                "double precision"
+            ],
+            [
+                "last_funding_rate",
+                "double precision"
+            ]
+        ],
+        "btc_stats": {
+            "min": "2025-01-01 00:00:00.015000+00:00",
+            "max": "2026-01-31 16:00:00.009000+00:00",
+            "count": 1188
+        },
+        "example_row": "(datetime.datetime(2025, 1, 11, 20, 0, tzinfo=datetime.timezone.utc), '1000BONKUSDT', 4.0, -7.96e-06)"
+    },
+    "trading_signals_labels": {
+        "columns": [
+            [
+                "time",
+                "timestamp with time zone"
+            ],
+            [
+                "pair_id",
+                "character varying"
+            ],
+            [
+                "direction",
+                "character varying"
+            ],
+            [
+                "hold_time_minutes",
+                "integer"
+            ],
+            [
+                "net_pnl",
+                "double precision"
+            ],
+            [
+                "y_label",
+                "integer"
+            ]
+        ],
+        "example_row": "(datetime.datetime(2026, 1, 20, 0, 30, tzinfo=datetime.timezone.utc), 'ALTUSDT-AVAXUSDT', 'SHORT', 30, 0.0052263811869389595, 1)"
+    },
+    "pairs_metadata": {
+        "columns": [
+            [
+                "formation_date",
+                "date"
+            ],
+            [
+                "pair_id",
+                "character varying"
+            ],
+            [
+                "beta",
+                "double precision"
+            ],
+            [
+                "johansen_eigenvalue",
+                "double precision"
+            ],
+            [
+                "kss_stat",
+                "double precision"
+            ],
+            [
+                "half_life_periods",
+                "double precision"
+            ],
+            [
+                "optimal_window",
+                "integer"
+            ],
+            [
+                "copula_rho",
+                "double precision"
+            ],
+            [
+                "copula_nu",
+                "double precision"
+            ],
+            [
+                "status",
+                "character varying"
+            ],
+            [
+                "bar_minutes",
+                "integer"
+            ],
+            [
+                "eg_coint_pvalue",
+                "double precision"
+            ],
+            [
+                "eg_coint_qvalue",
+                "double precision"
+            ]
+        ],
+        "example_row": "(datetime.date(2026, 1, 31), 'BIOUSDT-HUSDT', 1.5701315019394404, 0.9381856394154381, -2.0355203282377294, 53.22099018149548, 153, 0.1346582181810941, 4.273421167941363, 'READY_FOR_SIGNALS', 5, None, None)"
+    }
+}
