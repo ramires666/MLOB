@@ -6,5 +6,10 @@
   - Создана папка `data_pipeline` для загрузки данных.
   - Создана папка `features` для генерации признаков (с планом внедрения Numba).
   - Создана папка `labels` для псевдо-разметки (будущая доходность).
-  - Создана папка `temp_data` для хранения `.parquet` и кешей.
   - Начат перенос существующих `data_loader.py`, `feature_builder.py` и `labeler.py` в новые директории.
+  - В `data_pipeline/data_loader.py` внедрено 100% кэширование в Parquet для изоляции SQL-обращений.
+  - В `features/feature_builder.py` внедрен JIT-компилятор **Numba** (`@njit`) для расчета временных лагов (Inter-arrival time).
+  - В `labels/labeler.py` реализована полностью векторизованная логика Price Momentum и Future Return.
+  - Весь код снабжен избыточными комментариями для лучшего понимания.
+  - Создан `models/model_trainer.py` с алгоритмами EC, OC-SVM и CBLOF (использована pyod). Логика разделения Train/Test (look-ahead free).
+  - Создан `backtest/backtester.py` для тестирования сгенерированных аномальных сигналов с помощью векторизованной pandas логики и расчета метрик (PnL, Win Rate).
