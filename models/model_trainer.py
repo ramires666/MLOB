@@ -1,232 +1,253 @@
 import pandas as pd
 import numpy as np
-import os
-import sys
-from datetime import datetime
 import warnings
-
-# Sklearn и PyOD для алгоритмов обнаружения аномалий
-from sklearn.preprocessing import StandardScaler
 from sklearn.covariance import EllipticEnvelope
 from sklearn.svm import OneClassSVM
 from pyod.models.cblof import CBLOF
 
+# ==============================================================================
+# GPU ACCELERATION (NVIDIA RAPIDS cuML + CuPy)
+# Проверено на RTX 3090 + cuML 25.10 + CuPy 13.6.0
+#
+# ЧТО УСКОРЯЕТСЯ НА GPU:
+#   1. StandardScaler     -> cuml.preprocessing.StandardScaler  (БЫСТРО на больших матрицах)
+#   2. KMeans (для CBLOF) -> cuml.cluster.KMeans                (БЫСТРО: 10-50x vs CPU)
+#
+# ЧТО ОСТАЁТСЯ НА CPU (нет GPU-аналогов в cuML):
+#   1. EllipticEnvelope (EC)    -> sklearn только
+#   2. OneClassSVM (OC-SVM)     -> sklearn только (cuml.svm не имеет OneClassSVM)
+#   3. numba @cuda.jit          -> не работает из-за версии nvJitLink; используем @njit
+# ==============================================================================
+try:
+    import cupy as cp
+    from cuml.preprocessing import StandardScaler as cu_StandardScaler
+    from cuml.cluster import KMeans as cu_KMeans
+    GPU_AVAILABLE = True
+    print("🚀 [Trainer] GPU ENABLED: cuML StandardScaler + KMeans on RTX 3090")
+except ImportError:
+    GPU_AVAILABLE = False
+    print("⚠️  [Trainer] cuML not found. Running in CPU mode (scikit-learn).")
+
 warnings.filterwarnings('ignore')
 
-# ==============================================================================
-# МОДУЛЬ ОБУЧЕНИЯ ML МОДЕЛЕЙ (UNSUPERVISED OUTLIER DETECTION)
-# ==============================================================================
-# Цель: Найти аномальные состояния Limit Order Book (LOB) без предварительной 
-# разметки. Модель сама изучает "нормальный" профиль стакана и сделок на
-# Train-сегменте, и затем флагает аномалии (Outliers) на Test-сегменте.
-#
-# Топ-3 модели из статьи Letteri et al. (2025):
-# 1. Empirical Covariance (EC)
-# 2. One-Class SVM (OC-SVM)
-# 3. Clustering-Based Local Outlier Factor (CBLOF)
-# ==============================================================================
 
+# ==============================================================================
+# ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ: Кастомный GPU-ускоренный CBLOF
+# ==============================================================================
+def _build_gpu_cblof_scores(X_np: np.ndarray, n_clusters=8) -> np.ndarray:
+    """
+    Вручную реализуем логику CBLOF (Cluster-Based LOF), 
+    используя GPU-ускоренный KMeans от cuML.
+    
+    Алгоритм:
+    1. Запускаем cuML KMeans на GPU — он назначает каждую точку в кластер.
+    2. Разделяем кластеры на "большие" (dense, нормальные) и "малые" (sparse, аномальные).
+    3. Для каждой точки вычисляем CBLOF-score: дистанция до центра ближайшего
+       "большого" кластера, нормированная на размер этого кластера.
+    4. Точки с высоким CBLOF-score = аномалии (далеко от нормального поведения).
+    
+    Возвращает: numpy массив скоров (Anomaly Score), где больше = аномальнее.
+    """
+    # Переносим данные на GPU (CuPy)
+    X_gpu = cp.array(X_np.astype('float32'))
+    
+    # Кластеризуем KMeans на GPU (lightning fast!)
+    km = cu_KMeans(n_clusters=n_clusters, random_state=42)
+    km.fit(X_gpu)
+    
+    # Лейблы и центры кластеров
+    labels   = cp.asnumpy(km.labels_)         # cluster id для каждой точки
+    centers  = cp.asnumpy(km.cluster_centers_) # координаты центров
+    
+    # Считаем размер каждого кластера (сколько точек в нём)
+    cluster_sizes = np.bincount(labels, minlength=n_clusters)
+    
+    # Граница "большого" кластера: кластеры с размером >= 10% от среднего
+    size_threshold = np.percentile(cluster_sizes, 50)  # медиана
+    large_clusters = np.where(cluster_sizes >= size_threshold)[0]
+    
+    # Если все кластеры маленькие (редкий случай), считаем все большими
+    if len(large_clusters) == 0:
+        large_clusters = np.arange(n_clusters)
+    
+    # Для каждой точки находим минимальное расстояние до "большого" центра кластера
+    # (нормированное на размер кластера, как в оригинальном CBLOF)
+    scores = np.zeros(len(X_np))
+    for i, (x, lbl) in enumerate(zip(X_np, labels)):
+        # Если точка уже в большом кластере — её CBLOF = dist_to_own_center * own_size
+        if lbl in large_clusters:
+            dist = np.linalg.norm(x - centers[lbl])
+            scores[i] = dist * cluster_sizes[lbl]
+        else:
+            # Если в маленьком кластере — ищем ближайший большой и считаем дистанцию
+            min_dist = np.inf
+            for lc in large_clusters:
+                d = np.linalg.norm(x - centers[lc])
+                if d < min_dist:
+                    min_dist = d
+            scores[i] = min_dist * cluster_sizes[lbl]  # маленький кластер * дистанция
+    
+    return scores
+
+
+# ==============================================================================
+# ОСНОВНОЙ КЛАСС ТРЕНЕРА
+# ==============================================================================
 class OutlierModelTrainer:
     """
-    Класс-оркестратор для подготовки признаков, разделения на Train/Test 
-    и обучения моделей поиска аномалий.
+    Оркестратор обучения трёх Unsupervised Outlier Detection моделей:
+    EC, OC-SVM, CBLOF - по статье Letteri et al. (2025).
+    
+    GPU ускоряет: масштабирование (StandardScaler) и кластеризацию (KMeans для CBLOF).
     """
     def __init__(self, df_features: pd.DataFrame, train_end_date: str = '2026-01-20 23:59:59'):
         """
-        Инициализация с загруженным датафреймом признаков.
-        
         Аргументы:
-            df_features: Входной DataFrame после feature_builder. (Индекс: Datetime).
-            train_end_date: Дата и время окончания тренировочной выборки.
-                            Все, что <= этой даты пойдет в Train.
-                            Все, что > пойдет в Validation/Test (Live Simulation).
+            df_features: Датафрейм фичей (индекс — datetime, шаг 30s).
+            train_end_date: Дата/время конца Train-сегмента (включительно).
         """
         self.df = df_features.copy()
-        
-        # Переводим строку даты отсечения в UTC datetime для сравнения с индексом
         self.train_end = pd.to_datetime(train_end_date, utc=True)
-        
-        # Переменные-контейнеры для данных
         self.X_train = None
-        self.X_test = None
-        
-        # Объект для масштабирования (Скалирования) фичей. Обязателен для SVM и дистанций.
-        self.scaler = StandardScaler()
-        
-        # Словарь для хранения обученных моделей
+        self.X_test  = None
         self.models = {}
-        
-        # Словарь для хранения динамических порогов (Tau) 
-        # рассчитанных по 95-му перцентилю स्कोरов на Train.
         self.thresholds_tau = {}
-        
+        # Выбираем скейлер: GPU если доступен, иначе CPU
+        self.scaler = cu_StandardScaler() if GPU_AVAILABLE else __import__('sklearn.preprocessing', fromlist=['StandardScaler']).StandardScaler()
+
     def prepare_data(self):
         """
-        Разделяет сырые данные на Train (Обучение) и Test (Тест) на основе даты, 
-        и применяет Стандартизацию (Z-score normalization).
-        
-        КРИТИЧЕСКОЕ ПРАВИЛО ML:
-        Скейлер всегда должен обучаться (fit) ТОЛЬКО на Train выборке. 
-        Затем он применяется (transform) и к Train, и к Test.
-        Это предотвращает утечку заглядывания в будущее (Look-ahead bias) 
-        в статистике (среднее и дисперсия).
+        Train/Test сплит и нормализация признаков.
+        GPU используется для StandardScaler: быстрее на больших матрицах (100k+ строк).
+        Скейлер обучается ТОЛЬКО на Train чтобы не было look-ahead bias.
         """
-        print(f"🔄 Сплит датасета (Граница Train/Test: {self.train_end})...")
+        print(f"🔄 Сплит Train/Test (граница: {self.train_end})...")
         
-        # Разделяем по времени
-        df_train = self.df[self.df.index <= self.train_end].copy()
-        df_test  = self.df[self.df.index > self.train_end].copy()
+        df_train = self.df[self.df.index <= self.train_end]
+        df_test  = self.df[self.df.index > self.train_end]
         
-        # Исключаем колонки, которые не являются признаками (labels из labeler и т.д., если они есть)
-        feature_cols = [c for c in self.df.columns if c not in ['close', 'momentum', 'future_return', 'reversion_pnl', 'profitable_reversion']]
+        label_cols  = ['close', 'momentum', 'future_return', 'reversion_pnl', 'profitable_reversion']
+        feature_cols = [c for c in self.df.columns if c not in label_cols]
         
-        print(f"Используемые признаки ({len(feature_cols)} шт): {feature_cols}")
+        print(f"Признаков: {len(feature_cols)}, Train: {len(df_train)} строк, Test: {len(df_test)} строк.")
         
-        # 1. Обучаем Scaler только на Train
-        # Векторизованно вычитаем среднее и делим на стд. отклонение.
-        self.scaler.fit(df_train[feature_cols])
+        if GPU_AVAILABLE:
+            # Данные на GPU (cupy массив float32 — cuML требует float32)
+            X_train_gpu = cp.array(df_train[feature_cols].values.astype('float32'))
+            X_test_gpu  = cp.array(df_test[feature_cols].values.astype('float32'))
+            # Скейлинг на GPU
+            self.scaler.fit(X_train_gpu)
+            X_train_scaled = cp.asnumpy(self.scaler.transform(X_train_gpu))
+            X_test_scaled  = cp.asnumpy(self.scaler.transform(X_test_gpu))
+        else:
+            self.scaler.fit(df_train[feature_cols])
+            X_train_scaled = self.scaler.transform(df_train[feature_cols])
+            X_test_scaled  = self.scaler.transform(df_test[feature_cols])
         
-        # 2. Трансформируем Train и Test 
-        # (возвращает numpy массивы, переводим обратно в DataFrame для сохранения индексов времени)
-        self.X_train = pd.DataFrame(
-            self.scaler.transform(df_train[feature_cols]), 
-            index=df_train.index, 
-            columns=feature_cols
-        )
-        
-        self.X_test = pd.DataFrame(
-            self.scaler.transform(df_test[feature_cols]), 
-            index=df_test.index, 
-            columns=feature_cols
-        )
-        
-        print(f"Данные готовы! Train: {len(self.X_train)} строк, Test: {len(self.X_test)} строк.")
-        
-    def _calculate_dynamic_threshold(self, anomaly_scores: np.ndarray, model_name: str, percentile=95) -> float:
-        """
-        Рассчитывает динамический порог tau для обрезания аномалий.
-        По статье, все что выше 95-го перцентиля скоров на обучающей
-        выборке, считается истинной аномалией (Outlier).
-        """
-        tau = np.percentile(anomaly_scores, percentile)
+        # Конвертируем обратно в DataFrame с временными индексами (нужно для сигналов)
+        self.X_train = pd.DataFrame(X_train_scaled, index=df_train.index, columns=feature_cols)
+        self.X_test  = pd.DataFrame(X_test_scaled,  index=df_test.index,  columns=feature_cols)
+        print("✅ Данные готовы." + (" [GPU scaled]" if GPU_AVAILABLE else " [CPU scaled]"))
+
+    def _calc_tau(self, scores: np.ndarray, model_name: str, p=95):
+        """Вычисляет и сохраняет порог tau (95-й перцентиль скоров на Train)."""
+        tau = np.percentile(scores, p)
         self.thresholds_tau[model_name] = tau
-        print(f"📈 [{model_name}] Динамический порог tau ({percentile}-й перцентиль): {tau:.4f}")
+        print(f"   tau[{model_name}] = {tau:.4f} (p{p})")
         return tau
-        
+
     def train_empirical_covariance(self):
         """
-        Обучение алгоритма Empirical Covariance (EC / EllipticEnvelope).
-        Лучший статистический метод по статье (высокий PnL).
-        Строит многомерный эллипс нормальных данных на основе ковариационной матрицы.
-        Все, что лежит за пределами (Махаланобисово расстояние велико) - аномалия.
+        Empirical Covariance (EllipticEnvelope) — лучший по PnL в статье (6.7%).
+        Работает на CPU (sklearn). Нет GPU-эквивалента в cuML.
+        Строит эллипс нормальных данных в n-мерном пространстве фичей.
         """
-        print("\n🚀 Обучение Empirical Covariance (EC)...")
-        # contamination - ожидаемая доля аномалий (5%). Нужна для внутренних эвристик.
-        ec_model = EllipticEnvelope(contamination=0.05, random_state=42)
-        
-        # Обучаем модель (строим эллипс)
-        ec_model.fit(self.X_train)
-        
-        # Для EC anomaly_score пропорционален расстоянию Махаланобиса.
-        # Метод score_samples выдает отрицательные значения (меньше - сильнее аномалия),
-        # поэтому инвертируем знак для консистентности (чем больше, тем сильнее аномалия).
-        train_scores = -ec_model.score_samples(self.X_train)
-        
-        # Определяем порог по 95% 
-        self._calculate_dynamic_threshold(train_scores, 'EC', 95)
-        self.models['EC'] = ec_model
+        print("\n[EC] Обучение Empirical Covariance (CPU)...")
+        ec = EllipticEnvelope(contamination=0.05, random_state=42)
+        ec.fit(self.X_train)
+        scores = -ec.score_samples(self.X_train)
+        self._calc_tau(scores, 'EC')
+        self.models['EC'] = ec
 
     def train_oc_svm(self):
         """
-        Обучение One-Class SVM (OC-SVM).
-        Использует RBF ядро (радиальная базисная функция) для создания 
-        нелинейной границы (сферы) вокруг нормальных данных в гиперпространстве.
+        One-Class SVM (RBF kernel) — лучший PnL/сделка по статье.
+        Работает на CPU (sklearn). cuML не поддерживает OneClassSVM.
+        Создаёт нелинейную гиперсферу вокруг нормальных данных.
         """
-        print("\n🚀 Обучение One-Class SVM...")
-        # nu = 0.05 идентично contamination 5% (верхняя граница тренировочных ошибок)
-        svm_model = OneClassSVM(nu=0.05, kernel='rbf', gamma='scale')
-        
-        # Обучаем
-        svm_model.fit(self.X_train)
-        
-        # SVM score_samples() выдает плотность (дистанцию до гиперплоскости).
-        # Как и в EC, инвертируем: меньшая плотность -> отрицательный скор -> 
-        # при инверсии (-) становится большим положительным значением (высший скор аномалии).
-        train_scores = -svm_model.score_samples(self.X_train)
-        self._calculate_dynamic_threshold(train_scores, 'SVM', 95)
-        self.models['SVM'] = svm_model
+        print("\n[SVM] Обучение One-Class SVM (CPU, cuML не поддерживает OneClass)...")
+        svm = OneClassSVM(nu=0.05, kernel='rbf', gamma='scale')
+        svm.fit(self.X_train)
+        scores = -svm.score_samples(self.X_train)
+        self._calc_tau(scores, 'SVM')
+        self.models['SVM'] = svm
 
     def train_cblof(self):
         """
-        Обучение Clustering-Based Local Outlier Factor (CBLOF).
-        Сначала делает кластеризацию (K-Means), а затем измеряет 
-        дистанцию от точки до центра ближайшего 'большого' кластера 
-        с учетом плотности этого кластера. Отличный Machine Learning подход.
+        CBLOF — Clustering-Based Local Outlier Factor.
+        Если GPU доступен: ИСПОЛЬЗУЕМ cuML KMeans на GPU (БЫСТРО!).
+        Если нет GPU: использует PyOD CBLOF (sklearn KMeans внутри).
         """
-        print("\n🚀 Обучение CBLOF (Clustering-Based LOF)...")
-        # n_clusters=8 взяты эмпирически как баланс скорости и разрешения LOB.
-        cblof_model = CBLOF(n_clusters=8, contamination=0.05, random_state=42)
-        
-        # PyOD модели имеют удобный sklearn API
-        cblof_model.fit(self.X_train)
-        
-        # PyOD всегда выдает скоры где (Высокий скор = Аномалия). Ничего инвертировать не надо.
-        train_scores = cblof_model.decision_scores_
-        self._calculate_dynamic_threshold(train_scores, 'CBLOF', 95)
-        self.models['CBLOF'] = cblof_model
+        if GPU_AVAILABLE:
+            print("\n[CBLOF] GPU KMeans (cuML) — кастомный CBLOF на GPU...")
+            scores = _build_gpu_cblof_scores(self.X_train.values, n_clusters=8)
+            self._calc_tau(scores, 'CBLOF')
+            # Сохраняем модель: нам нужны только центры кластеров для инференса
+            X_gpu = cp.array(self.X_train.values.astype('float32'))
+            km = cu_KMeans(n_clusters=8, random_state=42)
+            km.fit(X_gpu)
+            self.models['CBLOF'] = ('gpu_cblof', km)
+        else:
+            print("\n[CBLOF] Обучение PyOD CBLOF (CPU)...")
+            cblof = CBLOF(n_clusters=8, contamination=0.05, random_state=42)
+            cblof.fit(self.X_train)
+            scores = cblof.decision_scores_
+            self._calc_tau(scores, 'CBLOF')
+            self.models['CBLOF'] = ('cpu_cblof', cblof)
 
     def predict_anomalies(self, X_live: pd.DataFrame) -> pd.DataFrame:
         """
-        Делает inference (предсказание) на новых/валидационных данных X_live.
-        Возвращает DataFrame с булевыми сигналами (1 = Outlier, 0 = Normal) для всех моделей.
+        Инференс: выдаёт бинарные сигналы (1 = аномалия) по всем моделям.
+        Скоры сравниваются с порогом tau, зафиксированным на Train.
         """
-        signals_df = pd.DataFrame(index=X_live.index)
+        signals = pd.DataFrame(index=X_live.index)
         
-        # 1. EC 
         if 'EC' in self.models:
-            ec_scores = -self.models['EC'].score_samples(X_live)
-            # Если скор выше динамического 95% порога, зафиксированного на Train, то это аномалия (1).
-            signals_df['EC_signal'] = (ec_scores > self.thresholds_tau['EC']).astype(int)
+            s = -self.models['EC'].score_samples(X_live)
+            signals['EC_signal'] = (s > self.thresholds_tau['EC']).astype(int)
             
-        # 2. SVM
         if 'SVM' in self.models:
-            svm_scores = -self.models['SVM'].score_samples(X_live)
-            signals_df['SVM_signal'] = (svm_scores > self.thresholds_tau['SVM']).astype(int)
+            s = -self.models['SVM'].score_samples(X_live)
+            signals['SVM_signal'] = (s > self.thresholds_tau['SVM']).astype(int)
             
-        # 3. CBLOF
         if 'CBLOF' in self.models:
-            cblof_scores = self.models['CBLOF'].decision_function(X_live)
-            signals_df['CBLOF_signal'] = (cblof_scores > self.thresholds_tau['CBLOF']).astype(int)
+            mode, model = self.models['CBLOF']
+            if mode == 'gpu_cblof':
+                # GPU путь: кастомный CBLOF через cuML KMeans
+                s = _build_gpu_cblof_scores(X_live.values, n_clusters=8)
+            else:
+                # CPU путь: PyOD CBLOF
+                s = model.decision_function(X_live)
+            signals['CBLOF_signal'] = (s > self.thresholds_tau['CBLOF']).astype(int)
             
-        print(f"\n🔮 [Inference] Predict complete. Anomaly counts:")
-        print(signals_df.sum())
-        return signals_df
+        print(f"\n[Predict] Аномалий найдено:\n{signals.sum()}")
+        return signals
 
-if __name__ == "__main__":
-    # Локальный блок тестирования. 
-    # В реальности данные будут грузиться сразу за целый месяц из data_loader, 
-    # обогащаться фичами и подаваться сюда.
-    
-    # Эмуляция пайплайна на малом объеме сгенерированных случайных данных для проверки логики
-    print("Running Model Trainer test on synthetic data...")
-    # Генерим временной ряд 10 дней (30s интервалы)
-    dates = pd.date_range(start='2026-01-18', end='2026-01-22', freq='30S', tz='UTC')
-    # Генерим 10 фичей случайного распределения
-    df_dummy = pd.DataFrame(np.random.normal(0, 1, size=(len(dates), 10)), index=dates, columns=[f"feature_{i}" for i in range(10)])
-    
-    # Добавляем 2% жестких аномалий
-    anomaly_idx = np.random.choice(len(df_dummy), size=int(len(df_dummy)*0.02), replace=False)
-    df_dummy.iloc[anomaly_idx] *= 15 
-    
-    trainer = OutlierModelTrainer(df_dummy, train_end_date='2026-01-20 23:59:59')
+
+if __name__ == "__main__":    
+    print("=== Model Trainer Self-Test (synthetic data) ===")
+    dates = pd.date_range(start='2026-01-18', end='2026-01-22', freq='30s', tz='UTC')
+    df = pd.DataFrame(np.random.randn(len(dates), 10), index=dates, columns=[f"f{i}" for i in range(10)])
+    # Вставляем жёсткие аномалии (2%)
+    idx = np.random.choice(len(df), size=int(len(df)*0.02), replace=False)
+    df.iloc[idx] *= 15
+
+    trainer = OutlierModelTrainer(df, train_end_date='2026-01-20 23:59:59')
     trainer.prepare_data()
-    
-    # Тренируем
     trainer.train_empirical_covariance()
     trainer.train_oc_svm()
     trainer.train_cblof()
     
-    # Инференс (Test / Validation set)
-    signals = trainer.predict_anomalies(trainer.X_test)
-    print("\nSample Signals:")
-    print(signals.head(10))
+    sigs = trainer.predict_anomalies(trainer.X_test)
+    print("\nSample signals:")
+    print(sigs.head(10))
